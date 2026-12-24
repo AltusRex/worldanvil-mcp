@@ -141,7 +141,8 @@ export function getToolDefinitions() {
     // ===== ARTICLES =====
     {
       name: "worldanvil_list_articles",
-      description: "List articles in a specific world",
+      description:
+        "List articles in a specific world. With no category, returns every article in the world (all categories, subcategories and uncategorized pages, plus private/draft pages the account can see), paging automatically through the 100-item API cap. Pass category to scope the list: accepts a category id, slug (locations-category) or title (Locations, case-insensitive). By default a category scope also includes its subcategories; set include_subcategories to false for that category only. Use limit and offset to page the result yourself.",
       inputSchema: {
         type: "object",
         properties: {
@@ -149,13 +150,24 @@ export function getToolDefinitions() {
             type: "string",
             description: "The ID of the world to list articles from",
           },
+          category: {
+            type: "string",
+            description:
+              "Optional category scope: category id (UUID), slug (locations-category) or title (Locations). Omit to list all articles in the world.",
+          },
+          include_subcategories: {
+            type: "boolean",
+            description:
+              "When category is set, also include articles in its subcategories. Default true. Set false to list only articles directly in that category.",
+          },
           offset: {
             type: "number",
-            description: "Pagination offset (optional)",
+            description: "Pagination offset (optional). Default 0.",
           },
           limit: {
             type: "number",
-            description: "Maximum number of articles to return (optional)",
+            description:
+              "Maximum number of articles to return (optional). Omit to return all matches.",
           },
         },
         required: ["world_id"],

@@ -223,6 +223,11 @@ export class WorldAnvilClient {
 
   /**
    * List articles in a world
+   *
+   * WorldAnvil treats an omitted category as "every article in the world".
+   * Sending category { id: "-1" } restricts the result to uncategorized
+   * articles only, so only include the field when a category is given.
+   * The API caps a page at 100 items; callers must page with offset.
    */
   async listArticles(worldId, options = {}) {
     const body = {
@@ -230,10 +235,11 @@ export class WorldAnvilClient {
       offset: options.offset !== undefined ? String(options.offset) : "0",
     };
 
-    if (options.category !== undefined) {
-      body.category = options.category;
-    } else {
-      body.category = { id: "-1" };
+    if (options.category !== undefined && options.category !== null) {
+      body.category =
+        typeof options.category === "string"
+          ? { id: options.category }
+          : options.category;
     }
 
     return this.request(`/world/articles?id=${worldId}`, "POST", body);
