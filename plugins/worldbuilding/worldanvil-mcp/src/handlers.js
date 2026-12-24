@@ -195,6 +195,74 @@ function errorResponse(error) {
  * @param {WorldAnvilClient} client - API client instance
  * @returns {Promise<Object>} MCP tool response
  */
+/**
+ * Resolve a category reference (id, slug or title) to a category record.
+ * Matching is case-insensitive. Throws a helpful error when no single
+ * category matches.
+ */
+async function resolveCategory(client, worldId, wanted) {
+  const res = await client.listCategories(worldId, { limit: 500, offset: 0 });
+  const categories = (res && res.entities) || [];
+  const norm = (value) => String(value || "").trim().toLowerCase();
+  const w = norm(wanted);
+  const exact = categories.filter((c) => {
+    const slug = norm(c.slug);
+    return (
+      c.id === wanted ||
+      slug === w ||
+      slug === `${w}-category` ||
+      slug.replace(/-category$/, "") === w ||
+      norm(c.title) === w
+    );
+  });
+  if (exact.length === 1) return exact[0];
+  const partial = categories.filter((c) => {
+    const slug = norm(c.slug);
+    return slug.includes(w) || norm(c.title).includes(w);
+  });
+  if (partial.length === 1) return partial[0];
+  const list = categories
+    .map((c) => `${c.title} (${c.slug}, ${c.id})`)
+    .join(", ");
+  if (partial.length > 1) {
+    throw new Error(
+      `Category "${wanted}" is ambiguous. Matches: ${partial
+        .map((c) => `${c.title} (${c.slug})`)
+        .join(", ")}. Pass the full title, slug or id.`,
+    );
+  }
+  throw new Error(
+    `Category "${wanted}" not found. Available categories: ${list}`,
+  );
+}
+
+/**
+ * Return the root category id plus descendant ids. Uses getCategory, whose
+ * children list holds direct subcategories (listCategories does not expose
+ * parent links).
+ */
+async function collectCategoryTree(client, rootId, includeSubcategories) {
+  const queue = [rootId];
+  const visited = new Set();
+  const out = [];
+  while (queue.length > 0) {
+    const id = queue.shift();
+    if (visited.has(id)) continue;
+    visited.add(id);
+    out.push(id);
+    if (!includeSubcategories) continue;
+    try {
+      const category = await client.getCategory(id);
+      for (const child of (category && category.children) || []) {
+        if (child && child.id) queue.push(child.id);
+      }
+    } catch {
+      // A category that cannot be read still lists its own direct articles.
+    }
+  }
+  return out;
+}
+
 export async function handleToolCall(name, args, client) {
   // "auto" (default): convert Markdown, keep BBCode/HTML/CSS as given.
   // raw: true → never convert; raw: false → always convert;
@@ -237,10 +305,131 @@ export async function handleToolCall(name, args, client) {
 
       // ===== ARTICLES =====
       case "worldanvil_list_articles": {
-        const options = {};
-        if (args.offset !== undefined) options.offset = args.offset;
-        if (args.limit !== undefined) options.limit = args.limit;
-        return jsonResponse(await client.listArticles(args.world_id, options));
+        const worldId = args.world_id;
+        const PAGE_SIZE = 100; // API cap per page
+        const toCount = (value, fallback) => {
+          if (value === undefined || value === null) return fallback;
+          const n = Number(value);
+          return Number.isFinite(n) ? Math.max(0, Math.floor(n)) : fallback;
+        };
+        const requestedLimit =
+          args.limit === undefined || args.limit === null
+            ? null
+            : toCount(args.limit, 0);
+        const requestedOffset = toCount(args.offset, 0);
+
+        const rawCategory =
+          args.category !== undefined ? args.category : args.category_id;
+        let categoryInfo = null;
+        let categoryIds = null;
+        if (
+          rawCategory !== undefined &&
+          rawCategory !== null &&
+          String(rawCategory).trim() !== ""
+        ) {
+          const root = await resolveCategory(
+            client,
+            worldId,
+            String(rawCategory).trim(),
+          );
+          const includeSubcategories = args.include_subcategories !== false;
+          categoryIds = await collectCategoryTree(
+            client,
+            root.id,
+            includeSubcategories,
+          );
+          categoryInfo = {
+            id: root.id,
+            title: root.title,
+            slug: root.slug,
+            include_subcategories: includeSubcategories,
+            category_ids: categoryIds,
+          };
+        }
+
+        let base = {};
+        const collected = [];
+        const seen = new Set();
+        const add = (entities) => {
+          for (const entity of entities || []) {
+            if (entity && entity.id && !seen.has(entity.id)) {
+              seen.add(entity.id);
+              collected.push(entity);
+            }
+          }
+        };
+
+        if (!categoryIds) {
+          // Whole world: page through the API until it runs out or limit is met.
+          let offset = requestedOffset;
+          let remaining = requestedLimit === null ? Infinity : requestedLimit;
+          while (remaining > 0) {
+            const pageSize = Math.min(
+              PAGE_SIZE,
+              remaining === Infinity ? PAGE_SIZE : remaining,
+            );
+            const res = await client.listArticles(worldId, {
+              offset,
+              limit: pageSize,
+            });
+            if (res && typeof res === "object") base = res;
+            const entities = (res && res.entities) || [];
+            add(entities);
+            if (entities.length < pageSize) break;
+            offset += entities.length;
+            if (remaining !== Infinity) remaining -= entities.length;
+          }
+          const payload = {
+            ...base,
+            success: base.success !== undefined ? base.success : true,
+            world_id: worldId,
+            count: collected.length,
+            offset: requestedOffset,
+            entities: collected,
+          };
+          if (requestedLimit !== null) payload.limit = requestedLimit;
+          return jsonResponse(payload);
+        }
+
+        // Category scope: fetch each category in the tree, then page the result.
+        for (const categoryId of categoryIds) {
+          let offset = 0;
+          while (true) {
+            const res = await client.listArticles(worldId, {
+              offset,
+              limit: PAGE_SIZE,
+              category: { id: categoryId },
+            });
+            if (!Object.keys(base).length && res && typeof res === "object")
+              base = res;
+            const entities = (res && res.entities) || [];
+            add(entities);
+            if (entities.length < PAGE_SIZE) break;
+            offset += entities.length;
+          }
+        }
+        const total = collected.length;
+        const entities =
+          requestedOffset > 0 || requestedLimit !== null
+            ? collected.slice(
+                requestedOffset,
+                requestedLimit === null
+                  ? undefined
+                  : requestedOffset + requestedLimit,
+              )
+            : collected;
+        const payload = {
+          ...base,
+          success: base.success !== undefined ? base.success : true,
+          world_id: worldId,
+          category: categoryInfo,
+          count: entities.length,
+          total_in_scope: total,
+          offset: requestedOffset,
+          entities,
+        };
+        if (requestedLimit !== null) payload.limit = requestedLimit;
+        return jsonResponse(payload);
       }
 
       case "worldanvil_get_article":
